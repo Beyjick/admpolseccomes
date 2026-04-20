@@ -1,0 +1,1191 @@
+-- ============================================================
+--                    BIRYUKOV SPAWNER
+--              made by biryukov | discord: .gg/kvFmWppHrZ
+-- ============================================================
+
+-- ============================================================
+-- FIX: Dynamic upvalue scanning instead of hardcoded index 7
+-- ============================================================
+local originalRemotes = {}
+
+local routerClientInit = require(game.ReplicatedStorage.Fsys).load('RouterClient').init
+
+-- Scan ALL upvalues to find the remotes table dynamically
+local foundUpvalue = nil
+local foundIndex = nil
+
+for i = 1, 100 do
+    local ok, val = pcall(debug.getupvalue, routerClientInit, i)
+    if not ok then break end
+    if type(val) == 'table' then
+        -- Check if it looks like a remotes table (contains RemoteFunction/RemoteEvent instances)
+        local isRemoteTable = false
+        local count = 0
+        for k, v in pairs(val) do
+            count = count + 1
+            if type(v) == 'userdata' or (type(v) == 'table' and pcall(function() return v.ClassName end)) then
+                local ok2, cls = pcall(function() return v.ClassName end)
+                if ok2 and (cls == 'RemoteFunction' or cls == 'RemoteEvent' or cls == 'BindableFunction') then
+                    isRemoteTable = true
+                    break
+                end
+            end
+        end
+        -- Also check if it has string keys that look like API paths
+        if not isRemoteTable and count > 0 then
+            for k, v in pairs(val) do
+                if type(k) == 'string' and k:find('/') then
+                    isRemoteTable = true
+                    break
+                end
+            end
+        end
+        if isRemoteTable then
+            foundUpvalue = val
+            foundIndex = i
+            break
+        end
+    end
+end
+
+if foundUpvalue and foundIndex then
+    for i, v in pairs(foundUpvalue) do
+        if type(v) == 'userdata' or type(v) == 'table' then
+            pcall(function() v.Name = i end)
+        end
+        originalRemotes[i] = v
+    end
+else
+    -- Fallback: try common indices
+    for _, idx in ipairs({7, 6, 8, 5, 9, 10, 4, 3}) do
+        local ok, val = pcall(debug.getupvalue, routerClientInit, idx)
+        if ok and type(val) == 'table' then
+            local hasContent = false
+            for k, v in pairs(val) do
+                hasContent = true
+                originalRemotes[k] = v
+            end
+            if hasContent then
+                foundIndex = idx
+                foundUpvalue = val
+                break
+            end
+        end
+    end
+end
+
+local Fsys = require(game:GetService('ReplicatedStorage'):WaitForChild('Fsys'))
+local UIManager = Fsys.load('UIManager')
+local toys = Fsys.load('ClientData').get('inventory').toys
+local licenseUniqueId
+for i, v in pairs(toys) do
+    if v.id == 'trade_license' then
+        licenseUniqueId = i
+        break
+    end
+end
+
+local function hookedEquip(player, uniqueId, ...)
+    if uniqueId == licenseUniqueId then
+        UIManager.set_app_visibility('TradeHistoryApp', true)
+    end
+    if originalRemotes['ToolAPI/Equip'] then
+        return originalRemotes['ToolAPI/Equip'](player, uniqueId, ...)
+    end
+end
+
+local function hookedUnequip(player, uniqueId)
+    if uniqueId == licenseUniqueId then
+        UIManager.set_app_visibility('TradeHistoryApp', false)
+    end
+    if originalRemotes['ToolAPI/Unequip'] then
+        return originalRemotes['ToolAPI/Unequip'](player, uniqueId)
+    end
+end
+
+if foundIndex then
+    pcall(function()
+        debug.setupvalue(
+            routerClientInit,
+            foundIndex,
+            setmetatable({
+                ['ToolAPI/Equip'] = hookedEquip,
+                ['ToolAPI/Unequip'] = hookedUnequip,
+            }, {
+                __index = originalRemotes,
+                __newindex = function(t, k, v)
+                    if k == 'ToolAPI/Equip' or k == 'ToolAPI/Unequip' then
+                        rawset(t, k, v)
+                    else
+                        originalRemotes[k] = v
+                    end
+                end,
+            })
+        )
+    end)
+end
+
+-- ============================================================
+-- TRADE HISTORY HOOKS
+-- ============================================================
+local Players = game:GetService('Players')
+local ReplicatedStorage = game:GetService('ReplicatedStorage')
+
+local TradeHistoryApp = UIManager.apps.TradeHistoryApp
+local TradeApp = UIManager.apps.TradeApp
+local LocalPlayer = Players.LocalPlayer
+
+if TradeHistoryApp._ORIGINAL_create_trade_frame then
+    TradeHistoryApp._create_trade_frame = TradeHistoryApp._ORIGINAL_create_trade_frame
+end
+if TradeApp._ORIGINAL_change_local_trade_state then
+    TradeApp._change_local_trade_state = TradeApp._ORIGINAL_change_local_trade_state
+end
+if TradeApp._ORIGINAL_overwrite_local_trade_state then
+    TradeApp._overwrite_local_trade_state = TradeApp._ORIGINAL_overwrite_local_trade_state
+end
+
+TradeHistoryApp._ORIGINAL_create_trade_frame = TradeHistoryApp._create_trade_frame
+TradeApp._ORIGINAL_change_local_trade_state = TradeApp._change_local_trade_state
+TradeApp._ORIGINAL_overwrite_local_trade_state = TradeApp._overwrite_local_trade_state
+
+local tradeOffers = {}
+
+TradeApp._change_local_trade_state = function(self, change, ...)
+    local state = self:_get_local_trade_state()
+    if state and state.trade_id then
+        if state.sender == LocalPlayer and change.sender_offer then
+            tradeOffers[state.trade_id] = { items = table.clone(change.sender_offer.items), isSender = true }
+        elseif state.recipient == LocalPlayer and change.recipient_offer then
+            tradeOffers[state.trade_id] = { items = table.clone(change.recipient_offer.items), isSender = false }
+        end
+    end
+    return TradeApp._ORIGINAL_change_local_trade_state(self, change, ...)
+end
+
+TradeApp._overwrite_local_trade_state = function(self, trade, ...)
+    if not trade and TradeApp._last_trade_id then
+        tradeOffers[TradeApp._last_trade_id] = nil
+    end
+    return TradeApp._ORIGINAL_overwrite_local_trade_state(self, trade, ...)
+end
+
+TradeHistoryApp._create_trade_frame = function(self, tradeData, ...)
+    if tradeData.trade_id and tradeOffers[tradeData.trade_id] then
+        local offer = tradeOffers[tradeData.trade_id]
+        local modified = table.clone(tradeData)
+        if offer.isSender then modified.sender_items = table.clone(offer.items)
+        else modified.recipient_items = table.clone(offer.items) end
+        return self._ORIGINAL_create_trade_frame(self, modified, ...)
+    end
+    return self._ORIGINAL_create_trade_frame(self, tradeData, ...)
+end
+
+-- ============================================================
+-- VISUAL PETS TRADE HOOK
+-- ============================================================
+local data
+local _overwrite_local_trade_state = UIManager.apps.TradeApp._overwrite_local_trade_state
+UIManager.apps.TradeApp._overwrite_local_trade_state = function(self, trade, ...)
+    if trade then
+        local offer = trade.sender == Players.LocalPlayer and trade.sender_offer
+            or trade.recipient == Players.LocalPlayer and trade.recipient_offer
+        if offer and data then offer.items = data end
+    else
+        data = nil
+    end
+    return _overwrite_local_trade_state(self, trade, ...)
+end
+
+local _change_local_trade_state = UIManager.apps.TradeApp._change_local_trade_state
+UIManager.apps.TradeApp._change_local_trade_state = function(self, change, ...)
+    local trade = UIManager.apps.TradeApp.local_trade_state
+    if trade then
+        local team = trade.sender == Players.LocalPlayer and 'sender_offer'
+            or trade.recipient == Players.LocalPlayer and 'recipient_offer'
+        if team then
+            local offer = change[team]
+            if offer and offer.items then data = offer.items end
+        end
+    end
+    return _change_local_trade_state(self, change, ...)
+end
+
+-- ============================================================
+-- SPAWNER CORE
+-- ============================================================
+local TweenService = game:GetService('TweenService')
+local RunService = game:GetService('RunService')
+local UserInputService = game:GetService('UserInputService')
+local HttpService = game:GetService('HttpService')
+
+local activeFlags = { F = false, R = false, N = false, M = false }
+
+task.spawn(function()
+    local load = require(game.ReplicatedStorage:WaitForChild('Fsys')).load
+
+    set_thread_identity(2)
+    local clientData = load('ClientData')
+    local items = load('KindDB')
+    local router = load('RouterClient')
+    local downloader = load('DownloadClient')
+    local animationManager = load('AnimationManager')
+    local petRigs = load('new:PetRigs')
+    set_thread_identity(8)
+
+    local petModels = {}
+    local pets = {}
+    local equippedPet = nil
+    local mountedPet = nil
+    local currentMountTrack = nil
+
+    local function updateData(key, action)
+        local d = clientData.get(key)
+        local clonedData = table.clone(d)
+        clientData.predict(key, action(clonedData))
+    end
+
+    local function getUniqueId()
+        return HttpService:GenerateGUID(false)
+    end
+
+    local function getPetModel(kind)
+        if petModels[kind] then return petModels[kind] end
+        local streamed = downloader.promise_download_copy('Pets', kind):expect()
+        petModels[kind] = streamed
+        return streamed
+    end
+
+    local function createPet(id, properties)
+        local uniqueId = getUniqueId()
+        local item = items[id]
+        if not item then warn('Pet ID not found: ' .. id) return nil end
+        set_thread_identity(2)
+        local new_pet = {
+            unique = uniqueId, category = 'pets', id = id, kind = item.kind,
+            newness_order = math.random(1, 900000), properties = properties or {},
+        }
+        local inventory = clientData.get('inventory')
+        inventory.pets[uniqueId] = new_pet
+        set_thread_identity(8)
+        pets[uniqueId] = { data = new_pet, model = nil }
+        return new_pet
+    end
+
+    local function createToy(id)
+        local uniqueId = getUniqueId()
+        local item = items[id]
+        if not item then warn('Toy ID not found: ' .. id) return nil end
+        set_thread_identity(2)
+        local new_toy = {
+            unique = uniqueId, category = 'toys', id = id, kind = item.kind,
+            newness_order = math.random(1, 900000), properties = {},
+        }
+        local inventory = clientData.get('inventory')
+        inventory.toys[uniqueId] = new_toy
+        set_thread_identity(8)
+        return new_toy
+    end
+
+    local function neonify(model, entry)
+        local petModel = model:FindFirstChild('PetModel')
+        if not petModel then return end
+        for neonPart, configuration in pairs(entry.neon_parts) do
+            local trueNeonPart = petRigs.get(petModel).get_geo_part(petModel, neonPart)
+            trueNeonPart.Material = configuration.Material
+            trueNeonPart.Color = configuration.Color
+        end
+    end
+
+    local function addPetWrapper(wrapper)
+        updateData('pet_char_wrappers', function(petWrappers)
+            wrapper.unique = #petWrappers + 1
+            wrapper.index = #petWrappers + 1
+            petWrappers[#petWrappers + 1] = wrapper
+            return petWrappers
+        end)
+    end
+
+    local function addPetState(state)
+        updateData('pet_state_managers', function(petStates)
+            petStates[#petStates + 1] = state
+            return petStates
+        end)
+    end
+
+    local function findIndex(array, finder)
+        for index, value in pairs(array) do
+            if finder(value, index) then return index end
+        end
+        return nil
+    end
+
+    local function removePetWrapper(uniqueId)
+        updateData('pet_char_wrappers', function(petWrappers)
+            local index = findIndex(petWrappers, function(wrapper)
+                return wrapper.pet_unique == uniqueId
+            end)
+            if not index then return petWrappers end
+            table.remove(petWrappers, index)
+            for wrapperIndex, wrapper in pairs(petWrappers) do
+                wrapper.unique = wrapperIndex
+                wrapper.index = wrapperIndex
+            end
+            return petWrappers
+        end)
+    end
+
+    local function clearPetState(uniqueId)
+        local pet = pets[uniqueId]
+        if not pet or not pet.model then return end
+        updateData('pet_state_managers', function(states)
+            local index = findIndex(states, function(state) return state.char == pet.model end)
+            if not index then return states end
+            local clonedStates = table.clone(states)
+            clonedStates[index] = table.clone(clonedStates[index])
+            clonedStates[index].states = {}
+            return clonedStates
+        end)
+    end
+
+    local function setPetState(uniqueId, id)
+        local pet = pets[uniqueId]
+        if not pet or not pet.model then return end
+        updateData('pet_state_managers', function(states)
+            local index = findIndex(states, function(state) return state.char == pet.model end)
+            if not index then return states end
+            local clonedStates = table.clone(states)
+            clonedStates[index] = table.clone(clonedStates[index])
+            clonedStates[index].states = { { id = id } }
+            return clonedStates
+        end)
+    end
+
+    local function attachPlayerToPet(pet)
+        local character = Players.LocalPlayer.Character
+        if not character or not character.PrimaryPart then return false end
+        local ridePosition = pet:FindFirstChild('RidePosition', true)
+        if not ridePosition then return false end
+        local sourceAttachment = Instance.new('Attachment')
+        sourceAttachment.Parent = ridePosition
+        sourceAttachment.Position = Vector3.new(0, 1.237, 0)
+        sourceAttachment.Name = 'SourceAttachment'
+        local stateConnection = Instance.new('RigidConstraint')
+        stateConnection.Name = 'StateConnection'
+        stateConnection.Attachment0 = sourceAttachment
+        stateConnection.Attachment1 = character.PrimaryPart.RootAttachment
+        stateConnection.Parent = character
+        return true
+    end
+
+    local function clearPlayerState()
+        updateData('state_manager', function(state)
+            local clonedState = table.clone(state)
+            clonedState.states = {}
+            clonedState.is_sitting = false
+            return clonedState
+        end)
+    end
+
+    local function setPlayerState(id)
+        updateData('state_manager', function(state)
+            local clonedState = table.clone(state)
+            clonedState.states = { { id = id } }
+            clonedState.is_sitting = true
+            return clonedState
+        end)
+    end
+
+    local function removePetState(uniqueId)
+        local pet = pets[uniqueId]
+        if not pet or not pet.model then return end
+        updateData('pet_state_managers', function(petStates)
+            local index = findIndex(petStates, function(state) return state.char == pet.model end)
+            if not index then return petStates end
+            table.remove(petStates, index)
+            return petStates
+        end)
+    end
+
+    local function unmount(uniqueId)
+        local pet = pets[uniqueId]
+        if not pet or not pet.model then return end
+        if currentMountTrack then
+            currentMountTrack:Stop()
+            currentMountTrack:Destroy()
+        end
+        local sourceAttachment = pet.model:FindFirstChild('SourceAttachment', true)
+        if sourceAttachment then sourceAttachment:Destroy() end
+        if Players.LocalPlayer.Character then
+            for _, descendant in pairs(Players.LocalPlayer.Character:GetDescendants()) do
+                if descendant:IsA('BasePart') and descendant:GetAttribute('HaveMass') then
+                    descendant.Massless = false
+                end
+            end
+        end
+        clearPetState(uniqueId)
+        clearPlayerState()
+        pet.model:ScaleTo(1)
+        mountedPet = nil
+    end
+
+    local function mount(uniqueId, playerState, petState)
+        local pet = pets[uniqueId]
+        if not pet or not pet.model then return end
+        local player = Players.LocalPlayer
+        if not player.Character or not player.Character.PrimaryPart then return end
+        mountedPet = uniqueId
+        setPetState(uniqueId, petState)
+        setPlayerState(playerState)
+        pet.model:ScaleTo(2)
+        attachPlayerToPet(pet.model)
+        currentMountTrack = player.Character.Humanoid.Animator:LoadAnimation(
+            animationManager.get_track('PlayerRidingPet')
+        )
+        player.Character.Humanoid.Sit = true
+        for _, descendant in pairs(player.Character:GetDescendants()) do
+            if descendant:IsA('BasePart') and descendant.Massless == false then
+                descendant.Massless = true
+                descendant:SetAttribute('HaveMass', true)
+            end
+        end
+        currentMountTrack:Play()
+    end
+
+    local function fly(uniqueId) mount(uniqueId, 'PlayerFlyingPet', 'PetBeingFlown') end
+    local function ride(uniqueId) mount(uniqueId, 'PlayerRidingPet', 'PetBeingRidden') end
+
+    local function unequip(item)
+        local pet = pets[item.unique]
+        if not pet or not pet.model then return end
+        unmount(item.unique)
+        removePetWrapper(item.unique)
+        removePetState(item.unique)
+        pet.model:Destroy()
+        pet.model = nil
+        equippedPet = nil
+    end
+
+    local function equip(item)
+        if item.category == 'pets' then
+            if equippedPet then unequip(equippedPet) end
+            local petModel = getPetModel(item.kind):Clone()
+            petModel.Parent = workspace
+            pets[item.unique].model = petModel
+            if item.properties.neon or item.properties.mega_neon then
+                neonify(petModel, items[item.kind])
+            end
+            equippedPet = item
+            addPetWrapper({
+                char = petModel, mega_neon = item.properties.mega_neon,
+                neon = item.properties.neon, player = Players.LocalPlayer,
+                entity_controller = Players.LocalPlayer, controller = Players.LocalPlayer,
+                rp_name = item.properties.rp_name or '',
+                pet_trick_level = item.properties.pet_trick_level,
+                pet_unique = item.unique, pet_id = item.id,
+                location = { full_destination_id = 'housing', destination_id = 'housing', house_owner = Players.LocalPlayer },
+                pet_progression = { age = math.random(1, 900000), percentage = math.random(0.01, 0.99) },
+                are_colors_sealed = false, is_pet = true,
+            })
+            addPetState({
+                char = petModel, player = Players.LocalPlayer,
+                store_key = 'pet_state_managers', is_sitting = false,
+                chars_connected_to_me = {}, states = {},
+            })
+        else
+            return oldGet('ToolAPI/Equip'):InvokeServer(item.unique)
+        end
+    end
+
+    local oldGet = router.get
+
+    local function createRemoteFunctionMock(callback)
+        return { InvokeServer = function(_, ...) return callback(...) end }
+    end
+    local function createRemoteEventMock(callback)
+        return { FireServer = function(_, ...) return callback(...) end }
+    end
+
+    local equipRemote = createRemoteFunctionMock(function(uniqueId, metadata)
+        local pet = pets[uniqueId]
+        if pet then equip(pet.data) return true, { action = 'equip', is_server = true } end
+        return oldGet('ToolAPI/Equip'):InvokeServer(uniqueId, metadata)
+    end)
+
+    local unequipRemote = createRemoteFunctionMock(function(uniqueId)
+        local pet = pets[uniqueId]
+        if pet then unequip(pet.data) return true, { action = 'unequip', is_server = true } end
+        return oldGet('ToolAPI/Unequip'):InvokeServer(uniqueId)
+    end)
+
+    local rideRemote = createRemoteFunctionMock(function(item) ride(item.pet_unique) end)
+    local flyRemote = createRemoteFunctionMock(function(item) fly(item.pet_unique) end)
+    local unmountRemoteFunction = createRemoteFunctionMock(function() unmount(mountedPet) end)
+    local unmountRemoteEvent = createRemoteEventMock(function() unmount(mountedPet) end)
+
+    router.get = function(name)
+        if name == 'ToolAPI/Equip' then return equipRemote
+        elseif name == 'ToolAPI/Unequip' then return unequipRemote
+        elseif name == 'AdoptAPI/RidePet' then return rideRemote
+        elseif name == 'AdoptAPI/FlyPet' then return flyRemote
+        elseif name == 'AdoptAPI/ExitSeatStatesYield' then return unmountRemoteFunction
+        elseif name == 'AdoptAPI/ExitSeatStates' then return unmountRemoteEvent
+        end
+        return oldGet(name)
+    end
+
+    for _, charWrapper in pairs(clientData.get('pet_char_wrappers')) do
+        oldGet('ToolAPI/Unequip'):InvokeServer(charWrapper.pet_unique)
+    end
+
+    local Loads = require(game.ReplicatedStorage.Fsys).load
+    local InventoryDB = Loads('InventoryDB')
+
+    function GetPetByName(name)
+        for i, v in pairs(InventoryDB.pets) do
+            if v.name:lower() == name:lower() then return v.id end
+        end
+        return false
+    end
+
+    function GetToyByName(name)
+        for i, v in pairs(InventoryDB.toys) do
+            if v.name:lower() == name:lower() then return v.id end
+        end
+        return false
+    end
+
+    -- ============================================================
+    -- ULTRA BEAUTIFUL UI — made by biryukov
+    -- ============================================================
+
+    local screenGui = Instance.new('ScreenGui')
+    screenGui.Name = 'BiryukovSpawner'
+    screenGui.ResetOnSpawn = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    screenGui.Parent = LocalPlayer:WaitForChild('PlayerGui')
+
+    -- F6 toggle
+    local uiOpen = true
+    UserInputService.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.KeyCode == Enum.KeyCode.F6 then
+            uiOpen = not uiOpen
+            screenGui.Enabled = uiOpen
+        end
+    end)
+
+    -- ── GLASS CARD ──────────────────────────────────────────────
+    local CARD_W, CARD_H = 340, 420
+    local ACCENT   = Color3.fromRGB(130, 80, 255)
+    local ACCENT2  = Color3.fromRGB(255, 80, 180)
+    local DARK     = Color3.fromRGB(12, 10, 20)
+    local SURFACE  = Color3.fromRGB(22, 18, 38)
+    local SURFACE2 = Color3.fromRGB(30, 24, 52)
+    local TEXT_PRI = Color3.fromRGB(240, 235, 255)
+    local TEXT_SEC = Color3.fromRGB(160, 145, 210)
+
+    -- Outer glow shell
+    local glowShell = Instance.new('Frame')
+    glowShell.Size = UDim2.fromOffset(CARD_W + 20, CARD_H + 20)
+    glowShell.Position = UDim2.new(0.5, -(CARD_W/2+10), 0.5, -(CARD_H/2+10))
+    glowShell.BackgroundColor3 = ACCENT
+    glowShell.BackgroundTransparency = 0.6
+    glowShell.BorderSizePixel = 0
+    glowShell.Parent = screenGui
+    Instance.new('UICorner', glowShell).CornerRadius = UDim.new(0, 22)
+
+    -- Main card
+    local card = Instance.new('Frame')
+    card.Size = UDim2.fromOffset(CARD_W, CARD_H)
+    card.Position = UDim2.new(0.5, -CARD_W/2, 0.5, -CARD_H/2)
+    card.BackgroundColor3 = DARK
+    card.BackgroundTransparency = 0.05
+    card.BorderSizePixel = 0
+    card.Parent = screenGui
+    Instance.new('UICorner', card).CornerRadius = UDim.new(0, 16)
+
+    -- Card border
+    local cardStroke = Instance.new('UIStroke')
+    cardStroke.Color = ACCENT
+    cardStroke.Thickness = 1.5
+    cardStroke.Transparency = 0.3
+    cardStroke.Parent = card
+
+    -- Inner gradient overlay
+    local grad = Instance.new('UIGradient')
+    grad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(40, 28, 70)),
+        ColorSequenceKeypoint.new(0.5, Color3.fromRGB(12, 10, 20)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(20, 10, 35)),
+    })
+    grad.Rotation = 135
+    grad.Parent = card
+
+    -- ── HEADER ──────────────────────────────────────────────────
+    local header = Instance.new('Frame')
+    header.Size = UDim2.new(1, 0, 0, 54)
+    header.BackgroundColor3 = SURFACE
+    header.BackgroundTransparency = 0.3
+    header.BorderSizePixel = 0
+    header.Parent = card
+
+    local headerCorner = Instance.new('UICorner')
+    headerCorner.CornerRadius = UDim.new(0, 16)
+    headerCorner.Parent = header
+
+    -- Bottom mask for header rounded corners
+    local headerMask = Instance.new('Frame')
+    headerMask.Size = UDim2.new(1, 0, 0, 16)
+    headerMask.Position = UDim2.new(0, 0, 1, -16)
+    headerMask.BackgroundColor3 = SURFACE
+    headerMask.BackgroundTransparency = 0.3
+    headerMask.BorderSizePixel = 0
+    headerMask.Parent = header
+
+    local headerGrad = Instance.new('UIGradient')
+    headerGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(100, 60, 200)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(200, 60, 150)),
+    })
+    headerGrad.Rotation = 90
+    headerGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.6),
+        NumberSequenceKeypoint.new(1, 0.8),
+    })
+    headerGrad.Parent = header
+
+    -- Crown / logo icon
+    local iconLabel = Instance.new('TextLabel')
+    iconLabel.Size = UDim2.fromOffset(32, 32)
+    iconLabel.Position = UDim2.new(0, 14, 0.5, -16)
+    iconLabel.BackgroundTransparency = 1
+    iconLabel.Text = '👑'
+    iconLabel.TextSize = 22
+    iconLabel.Font = Enum.Font.GothamBold
+    iconLabel.Parent = header
+
+    -- Title
+    local titleLabel = Instance.new('TextLabel')
+    titleLabel.Size = UDim2.new(1, -90, 1, 0)
+    titleLabel.Position = UDim2.fromOffset(50, 0)
+    titleLabel.BackgroundTransparency = 1
+    titleLabel.Text = 'BIRYUKOV SPAWNER'
+    titleLabel.Font = Enum.Font.GothamBold
+    titleLabel.TextSize = 17
+    titleLabel.TextColor3 = TEXT_PRI
+    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    titleLabel.Parent = header
+
+    local titleGrad = Instance.new('UIGradient')
+    titleGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(220, 200, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 150, 220)),
+    })
+    titleGrad.Rotation = 0
+    titleGrad.Parent = titleLabel
+
+    -- Subtitle
+    local subLabel = Instance.new('TextLabel')
+    subLabel.Size = UDim2.new(1, -90, 0, 14)
+    subLabel.Position = UDim2.new(0, 50, 0, 32)
+    subLabel.BackgroundTransparency = 1
+    subLabel.Text = 'Made By Biryukov  •  F6 to hide'
+    subLabel.Font = Enum.Font.Gotham
+    subLabel.TextSize = 10
+    subLabel.TextColor3 = TEXT_SEC
+    subLabel.TextXAlignment = Enum.TextXAlignment.Left
+    subLabel.Parent = header
+
+    -- Close button
+    local closeBtn = Instance.new('TextButton')
+    closeBtn.Size = UDim2.fromOffset(28, 28)
+    closeBtn.Position = UDim2.new(1, -38, 0.5, -14)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(255, 60, 90)
+    closeBtn.BackgroundTransparency = 0.3
+    closeBtn.Text = '✕'
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 13
+    closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Parent = header
+    Instance.new('UICorner', closeBtn).CornerRadius = UDim.new(0, 8)
+    closeBtn.MouseButton1Click:Connect(function()
+        screenGui.Enabled = false
+        uiOpen = false
+    end)
+
+    -- ── TAB BAR ─────────────────────────────────────────────────
+    local tabBar = Instance.new('Frame')
+    tabBar.Size = UDim2.new(1, -24, 0, 36)
+    tabBar.Position = UDim2.new(0, 12, 0, 62)
+    tabBar.BackgroundColor3 = SURFACE2
+    tabBar.BackgroundTransparency = 0.2
+    tabBar.BorderSizePixel = 0
+    tabBar.Parent = card
+    Instance.new('UICorner', tabBar).CornerRadius = UDim.new(0, 10)
+
+    local tabNames = { 'Pets', 'Toys' }
+    local tabBtns = {}
+    local tabIndicator = Instance.new('Frame')
+    tabIndicator.Size = UDim2.new(0.5, -4, 1, -6)
+    tabIndicator.Position = UDim2.new(0, 3, 0, 3)
+    tabIndicator.BackgroundColor3 = ACCENT
+    tabIndicator.BackgroundTransparency = 0.2
+    tabIndicator.BorderSizePixel = 0
+    tabIndicator.Parent = tabBar
+    Instance.new('UICorner', tabIndicator).CornerRadius = UDim.new(0, 7)
+
+    local tabIndGrad = Instance.new('UIGradient')
+    tabIndGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(130, 80, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 80, 180)),
+    })
+    tabIndGrad.Rotation = 90
+    tabIndGrad.Parent = tabIndicator
+
+    for i, name in ipairs(tabNames) do
+        local btn = Instance.new('TextButton')
+        btn.Size = UDim2.new(0.5, 0, 1, 0)
+        btn.Position = UDim2.new((i-1)*0.5, 0, 0, 0)
+        btn.BackgroundTransparency = 1
+        btn.Text = name
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 14
+        btn.TextColor3 = i == 1 and TEXT_PRI or TEXT_SEC
+        btn.BorderSizePixel = 0
+        btn.Parent = tabBar
+        tabBtns[i] = btn
+    end
+
+    -- ── CONTENT AREA ────────────────────────────────────────────
+    local contentY = 106
+    local petContent = Instance.new('Frame')
+    petContent.Size = UDim2.new(1, -24, 1, -(contentY+12))
+    petContent.Position = UDim2.new(0, 12, 0, contentY)
+    petContent.BackgroundTransparency = 1
+    petContent.Visible = true
+    petContent.Parent = card
+
+    local toyContent = Instance.new('Frame')
+    toyContent.Size = UDim2.new(1, -24, 1, -(contentY+12))
+    toyContent.Position = UDim2.new(0, 12, 0, contentY)
+    toyContent.BackgroundTransparency = 1
+    toyContent.Visible = false
+    toyContent.Parent = card
+
+    local currentTab = 1
+    local function switchTab(idx)
+        currentTab = idx
+        petContent.Visible = idx == 1
+        toyContent.Visible = idx == 2
+        tabBtns[1].TextColor3 = idx == 1 and TEXT_PRI or TEXT_SEC
+        tabBtns[2].TextColor3 = idx == 2 and TEXT_PRI or TEXT_SEC
+        TweenService:Create(tabIndicator, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {
+            Position = UDim2.new((idx-1)*0.5, 3, 0, 3)
+        }):Play()
+    end
+    tabBtns[1].MouseButton1Click:Connect(function() switchTab(1) end)
+    tabBtns[2].MouseButton1Click:Connect(function() switchTab(2) end)
+
+    -- ── HELPERS ─────────────────────────────────────────────────
+    local function makeSection(parent, yOff, label)
+        local sec = Instance.new('TextLabel')
+        sec.Size = UDim2.new(1, 0, 0, 14)
+        sec.Position = UDim2.new(0, 0, 0, yOff)
+        sec.BackgroundTransparency = 1
+        sec.Text = label
+        sec.Font = Enum.Font.GothamBold
+        sec.TextSize = 10
+        sec.TextColor3 = TEXT_SEC
+        sec.TextXAlignment = Enum.TextXAlignment.Left
+        sec.TextTransparency = 0.2
+        sec.Parent = parent
+        return sec
+    end
+
+    local function makeInput(parent, yOff, placeholder)
+        local frame = Instance.new('Frame')
+        frame.Size = UDim2.new(1, 0, 0, 36)
+        frame.Position = UDim2.new(0, 0, 0, yOff)
+        frame.BackgroundColor3 = SURFACE2
+        frame.BackgroundTransparency = 0.1
+        frame.BorderSizePixel = 0
+        frame.Parent = parent
+        Instance.new('UICorner', frame).CornerRadius = UDim.new(0, 10)
+
+        local stroke = Instance.new('UIStroke')
+        stroke.Color = ACCENT
+        stroke.Thickness = 1.2
+        stroke.Transparency = 0.6
+        stroke.Parent = frame
+
+        local box = Instance.new('TextBox')
+        box.Size = UDim2.new(1, -12, 1, 0)
+        box.Position = UDim2.new(0, 10, 0, 0)
+        box.BackgroundTransparency = 1
+        box.PlaceholderText = placeholder
+        box.PlaceholderColor3 = TEXT_SEC
+        box.Text = ''
+        box.Font = Enum.Font.Gotham
+        box.TextSize = 13
+        box.TextColor3 = TEXT_PRI
+        box.ClearTextOnFocus = false
+        box.TextXAlignment = Enum.TextXAlignment.Left
+        box.Parent = frame
+
+        box.Focused:Connect(function()
+            TweenService:Create(stroke, TweenInfo.new(0.2), { Transparency = 0, Thickness = 1.8 }):Play()
+        end)
+        box.FocusLost:Connect(function()
+            TweenService:Create(stroke, TweenInfo.new(0.2), { Transparency = 0.6, Thickness = 1.2 }):Play()
+        end)
+
+        return box, stroke
+    end
+
+    local function makeButton(parent, yOff, h, text, col1, col2)
+        local btn = Instance.new('TextButton')
+        btn.Size = UDim2.new(1, 0, 0, h)
+        btn.Position = UDim2.new(0, 0, 0, yOff)
+        btn.BackgroundColor3 = col1
+        btn.BackgroundTransparency = 0.05
+        btn.Text = ''
+        btn.BorderSizePixel = 0
+        btn.Parent = parent
+        Instance.new('UICorner', btn).CornerRadius = UDim.new(0, 10)
+
+        local btnGrad = Instance.new('UIGradient')
+        btnGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, col1),
+            ColorSequenceKeypoint.new(1, col2 or col1),
+        })
+        btnGrad.Rotation = 135
+        btnGrad.Parent = btn
+
+        local lbl = Instance.new('TextLabel')
+        lbl.Size = UDim2.new(1, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = text
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 14
+        lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+        lbl.Parent = btn
+
+        local stroke = Instance.new('UIStroke')
+        stroke.Color = col1
+        stroke.Thickness = 1.5
+        stroke.Transparency = 0.5
+        stroke.Parent = btn
+
+        btn.MouseEnter:Connect(function()
+            TweenService:Create(btn, TweenInfo.new(0.15), { BackgroundTransparency = 0 }):Play()
+            TweenService:Create(stroke, TweenInfo.new(0.15), { Transparency = 0.1 }):Play()
+        end)
+        btn.MouseLeave:Connect(function()
+            TweenService:Create(btn, TweenInfo.new(0.15), { BackgroundTransparency = 0.05 }):Play()
+            TweenService:Create(stroke, TweenInfo.new(0.15), { Transparency = 0.5 }):Play()
+        end)
+
+        return btn, stroke, lbl
+    end
+
+    local function flashButton(stroke, lbl, success)
+        local col = success and Color3.fromRGB(80, 255, 140) or Color3.fromRGB(255, 80, 80)
+        local orig = lbl.Text
+        TweenService:Create(stroke, TweenInfo.new(0.1), { Color = col, Transparency = 0.0, Thickness = 2.5 }):Play()
+        task.delay(0.8, function()
+            TweenService:Create(stroke, TweenInfo.new(0.4), { Transparency = 0.5, Thickness = 1.5 }):Play()
+        end)
+    end
+
+    local function notify(title, text, dur)
+        game.StarterGui:SetCore('SendNotification', { Title = title, Text = text, Duration = dur or 4 })
+    end
+
+    local function capitalizeWords(str)
+        return (str:gsub('(%a)([%w_\']*)', function(a, b) return a:upper() .. b:lower() end))
+    end
+
+    -- ── FLAG COLORS ─────────────────────────────────────────────
+    local flagColors = {
+        M = Color3.fromRGB(180, 80, 255),
+        N = Color3.fromRGB(60, 255, 120),
+        F = Color3.fromRGB(60, 200, 255),
+        R = Color3.fromRGB(255, 80, 160),
+    }
+    local flagLabels = { M = 'Mega', N = 'Neon', F = 'Fly', R = 'Ride' }
+
+    -- ============================================================
+    -- PET CONTENT
+    -- ============================================================
+    local validPetNames, validPetNamesClean = {}, {}
+    do
+        local inv = require(game.ReplicatedStorage.Fsys).load('InventoryDB')
+        for id, item in pairs(inv.pets) do
+            validPetNames[#validPetNames+1] = item.name
+            validPetNamesClean[#validPetNamesClean+1] = item.name:lower():gsub('%s+','')
+        end
+    end
+
+    makeSection(petContent, 0, 'PET NAME')
+    local petBox, petBoxStroke = makeInput(petContent, 16, 'e.g. Shadow Dragon')
+
+    petBox:GetPropertyChangedSignal('Text'):Connect(function()
+        local t = petBox.Text
+        local cap = capitalizeWords(t)
+        if cap ~= t then petBox.Text = cap return end
+        local clean = t:lower():gsub('%s+','')
+        local valid = false
+        for _, n in ipairs(validPetNamesClean) do
+            if n == clean then valid = true break end
+        end
+        local col = t == '' and ACCENT or (valid and Color3.fromRGB(80,255,140) or Color3.fromRGB(255,80,80))
+        TweenService:Create(petBoxStroke, TweenInfo.new(0.3), { Color = col }):Play()
+    end)
+
+    -- Flag buttons row
+    makeSection(petContent, 62, 'MODIFIERS')
+    local flagRow = Instance.new('Frame')
+    flagRow.Size = UDim2.new(1, 0, 0, 34)
+    flagRow.Position = UDim2.new(0, 0, 0, 78)
+    flagRow.BackgroundTransparency = 1
+    flagRow.Parent = petContent
+
+    local flagBtns = {}
+    local totalFlagW = (4 * 72 + 3 * 6)
+    local flagStartX = (1 - totalFlagW/flagRow.AbsoluteSize.X)
+    for i, prefix in ipairs({'M','N','F','R'}) do
+        local fb = Instance.new('TextButton')
+        fb.Size = UDim2.new(0, 72, 1, 0)
+        fb.Position = UDim2.new(0, (i-1)*(78), 0, 0)
+        fb.BackgroundColor3 = SURFACE2
+        fb.BackgroundTransparency = 0.2
+        fb.Text = flagLabels[prefix]
+        fb.Font = Enum.Font.GothamBold
+        fb.TextSize = 12
+        fb.TextColor3 = TEXT_SEC
+        fb.BorderSizePixel = 0
+        fb.Parent = flagRow
+        Instance.new('UICorner', fb).CornerRadius = UDim.new(0, 8)
+
+        local fs = Instance.new('UIStroke')
+        fs.Color = flagColors[prefix]
+        fs.Thickness = 1.5
+        fs.Transparency = 0.6
+        fs.Parent = fb
+        flagBtns[prefix] = {btn=fb, stroke=fs}
+
+        fb.MouseButton1Click:Connect(function()
+            if prefix == 'M' and activeFlags['N'] then return end
+            if prefix == 'N' and activeFlags['M'] then return end
+            activeFlags[prefix] = not activeFlags[prefix]
+            local on = activeFlags[prefix]
+            TweenService:Create(fb, TweenInfo.new(0.2), {
+                BackgroundColor3 = on and flagColors[prefix] or SURFACE2,
+                BackgroundTransparency = on and 0.1 or 0.2,
+            }):Play()
+            TweenService:Create(fs, TweenInfo.new(0.2), {
+                Transparency = on and 0.0 or 0.6,
+                Thickness = on and 2 or 1.5,
+            }):Play()
+            fb.TextColor3 = on and Color3.fromRGB(255,255,255) or TEXT_SEC
+        end)
+    end
+
+    -- Status pill
+    local statusPill = Instance.new('Frame')
+    statusPill.Size = UDim2.new(1, 0, 0, 28)
+    statusPill.Position = UDim2.new(0, 0, 0, 122)
+    statusPill.BackgroundColor3 = SURFACE2
+    statusPill.BackgroundTransparency = 0.2
+    statusPill.BorderSizePixel = 0
+    statusPill.Parent = petContent
+    Instance.new('UICorner', statusPill).CornerRadius = UDim.new(0, 8)
+
+    local statusLabel = Instance.new('TextLabel')
+    statusLabel.Size = UDim2.new(1, -12, 1, 0)
+    statusLabel.Position = UDim2.new(0, 10, 0, 0)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Text = '◆ Normal'
+    statusLabel.Font = Enum.Font.Gotham
+    statusLabel.TextSize = 12
+    statusLabel.TextColor3 = TEXT_SEC
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.Parent = statusPill
+
+    RunService.Heartbeat:Connect(function()
+        local parts = {}
+        if activeFlags['M'] then parts[#parts+1] = '✦ Mega Neon' end
+        if activeFlags['N'] then parts[#parts+1] = '✦ Neon' end
+        if activeFlags['F'] then parts[#parts+1] = '✦ Fly' end
+        if activeFlags['R'] then parts[#parts+1] = '✦ Ride' end
+        statusLabel.Text = #parts > 0 and table.concat(parts, '  ') or '◆ Normal'
+        if #parts > 0 then
+            local col = activeFlags['M'] and flagColors.M or (activeFlags['N'] and flagColors.N or TEXT_PRI)
+            statusLabel.TextColor3 = col
+        else
+            statusLabel.TextColor3 = TEXT_SEC
+        end
+    end)
+
+    makeSection(petContent, 160, 'SPAWN')
+    local spawnBtn, spawnStroke, spawnLbl = makeButton(petContent, 176, 36, '⟡  Spawn Pet', Color3.fromRGB(90,50,200), Color3.fromRGB(200,60,160))
+    local highBtn, highStroke, highLbl = makeButton(petContent, 220, 36, '⟡  Spawn High Tier All', Color3.fromRGB(150,0,220), Color3.fromRGB(220,0,120))
+
+    spawnBtn.MouseButton1Click:Connect(function()
+        local name = petBox.Text
+        if name == '' then notify('⚠ Error', 'Enter a pet name first!', 3) flashButton(spawnStroke, spawnLbl, false) return end
+        local id = GetPetByName(name)
+        if not id then notify('⚠ Not Found', 'No pet named "'..name..'"', 3) flashButton(spawnStroke, spawnLbl, false) return end
+        local props = {
+            pet_trick_level = math.random(1,5),
+            neon = activeFlags['N'] and not activeFlags['M'],
+            mega_neon = activeFlags['M'],
+            rideable = activeFlags['R'],
+            flyable = activeFlags['F'],
+            age = math.random(1,900000),
+            ailments_completed = 0,
+            rp_name = '',
+        }
+        createPet(id, props)
+        notify('✔ Spawned!', name .. ' added to inventory!', 4)
+        flashButton(spawnStroke, spawnLbl, true)
+    end)
+
+    local highTierPets = {
+        'Shadow Dragon','Giant Panda','Cryptid','Bat Dragon','Frost Dragon',
+        'Giraffe','Owl','Parrot','Crow','Evil Unicorn','Arctic Reindeer',
+        'Hedgehog','Dalmatian','Turtle','Kangaroo','Lion','Elephant','Rhino',
+        'Cow','Blazing Lion','African Wild Dog','Flamingo','Diamond Butterfly',
+        'Mini Pig','Caterpillar','Albino Monkey','Blue Dog','Pink Cat','Haetae',
+        'Peppermint Penguin','Winged Tiger','Sugar Glider','Shark Puppy',
+        'Goat','Lion Cub','Nessie','Frostbite Bear','Balloon Unicorn',
+        'Honey Badger','Hot Doggo','Crocodile','Hare','Ram','Yeti','Jellyfish',
+        'Orchid Butterfly','Zombie Buffalo',
+    }
+
+    highBtn.MouseButton1Click:Connect(function()
+        local count = 0
+        for _, petName in ipairs(highTierPets) do
+            local pid = GetPetByName(petName)
+            if pid then
+                createPet(pid, {
+                    pet_trick_level = math.random(1,5),
+                    neon = activeFlags['N'] and not activeFlags['M'],
+                    mega_neon = activeFlags['M'],
+                    rideable = activeFlags['R'],
+                    flyable = activeFlags['F'],
+                    age = math.random(1,900000),
+                    ailments_completed = 0,
+                    rp_name = '',
+                })
+                count = count + 1
+            end
+        end
+        notify('✔ High Tier!', count .. ' pets spawned!', 5)
+        flashButton(highStroke, highLbl, count > 0)
+    end)
+
+    -- ============================================================
+    -- TOY CONTENT
+    -- ============================================================
+    local validToyNames, validToyNamesClean = {}, {}
+    do
+        local inv = require(game.ReplicatedStorage.Fsys).load('InventoryDB')
+        for id, item in pairs(inv.toys) do
+            validToyNames[#validToyNames+1] = item.name
+            validToyNamesClean[#validToyNamesClean+1] = item.name:lower():gsub('%s+','')
+        end
+    end
+
+    makeSection(toyContent, 0, 'TOY NAME')
+    local toyBox, toyBoxStroke = makeInput(toyContent, 16, 'e.g. Trade License')
+
+    toyBox:GetPropertyChangedSignal('Text'):Connect(function()
+        local t = toyBox.Text
+        local cap = capitalizeWords(t)
+        if cap ~= t then toyBox.Text = cap return end
+        local clean = t:lower():gsub('%s+','')
+        local valid = false
+        for _, n in ipairs(validToyNamesClean) do
+            if n == clean then valid = true break end
+        end
+        local col = t == '' and ACCENT or (valid and Color3.fromRGB(80,255,140) or Color3.fromRGB(255,80,80))
+        TweenService:Create(toyBoxStroke, TweenInfo.new(0.3), { Color = col }):Play()
+    end)
+
+    makeSection(toyContent, 62, 'SPAWN')
+    local toyBtn, toyStroke, toyLbl = makeButton(toyContent, 78, 36, '⟡  Spawn Toy', Color3.fromRGB(200, 90, 0), Color3.fromRGB(255, 160, 0))
+
+    toyBtn.MouseButton1Click:Connect(function()
+        local name = toyBox.Text
+        if name == '' then notify('⚠ Error', 'Enter a toy name first!', 3) flashButton(toyStroke, toyLbl, false) return end
+        local id = GetToyByName(name)
+        if not id then notify('⚠ Not Found', 'No toy named "'..name..'"', 3) flashButton(toyStroke, toyLbl, false) return end
+        createToy(id)
+        notify('✔ Spawned!', name .. ' added to inventory!', 4)
+        flashButton(toyStroke, toyLbl, true)
+    end)
+
+    -- ── ANIMATED GLOW ───────────────────────────────────────────
+    local glowColors = {
+        Color3.fromRGB(130,80,255),
+        Color3.fromRGB(200,60,180),
+        Color3.fromRGB(80,160,255),
+        Color3.fromRGB(255,80,130),
+    }
+    local glowIdx = 1
+    local function cycleGlow()
+        local next = glowIdx % #glowColors + 1
+        TweenService:Create(glowShell, TweenInfo.new(3, Enum.EasingStyle.Sine), {
+            BackgroundColor3 = glowColors[next]
+        }):Play()
+        TweenService:Create(cardStroke, TweenInfo.new(3, Enum.EasingStyle.Sine), {
+            Color = glowColors[next]
+        }):Play()
+        glowIdx = next
+        task.delay(3, cycleGlow)
+    end
+    task.delay(0, cycleGlow)
+
+    -- ── DRAG ────────────────────────────────────────────────────
+    local dragging, dragStart, startPos
+    local function syncShell()
+        glowShell.Position = UDim2.new(
+            card.Position.X.Scale, card.Position.X.Offset - 10,
+            card.Position.Y.Scale, card.Position.Y.Offset - 10
+        )
+    end
+
+    card.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = card.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+
+    card.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            card.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            syncShell()
+        end
+    end)
+
+    -- Intro animation
+    card.Size = UDim2.fromOffset(0, 0)
+    card.BackgroundTransparency = 1
+    TweenService:Create(card, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(CARD_W, CARD_H),
+        BackgroundTransparency = 0.05,
+    }):Play()
+    task.delay(0.1, syncShell)
+end)
